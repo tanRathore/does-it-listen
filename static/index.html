@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Does it listen?</title>
+<style>
+  body { font: 15px/1.45 -apple-system, "Segoe UI", sans-serif; margin: 0; background: #0b0e14; color: #e8eaf0; }
+  main { max-width: 1080px; margin: 0 auto; padding: 22px 16px 40px; }
+  h1 { font-size: 23px; margin: 0 0 4px; }
+  p.sub { margin: 0 0 16px; color: #8f98a8; }
+  canvas { width: 100%; border: 1px solid #232b3a; border-radius: 8px; display: block; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 12px 0; }
+  button, select { font: inherit; color: #e8eaf0; padding: 7px 13px; border: 1px solid #2f394b; background: #121722; border-radius: 6px; cursor: pointer; }
+  button.main { background: #f59e0b; color: #1b1203; border-color: #f59e0b; font-weight: 600; }
+  button:disabled { opacity: .4; cursor: default; }
+  label, small { color: #8f98a8; }
+  input[type=range] { accent-color: #f59e0b; }
+  #keys { display: flex; height: 92px; position: relative; margin-top: 12px; user-select: none; }
+  .wk { flex: 1; border: 1px solid #2f394b; background: #dfe3ea; border-radius: 0 0 5px 5px; margin-right: -1px;
+        display: flex; align-items: flex-end; justify-content: center; padding-bottom: 5px; color: #6b7382; font-size: 12px; }
+  .bk { position: absolute; top: 0; width: 5.2%; height: 56px; background: #0b0e14; border: 1px solid #2f394b; border-radius: 0 0 4px 4px;
+        color: #8f98a8; font-size: 11px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 4px; box-sizing: border-box; }
+  .wk.on, .bk.on { background: #f59e0b; color: #1b1203; }
+  #score { font-size: 38px; font-weight: 600; color: #f59e0b; }
+  #scale { position: relative; height: 80px; margin: 6px 0 2px; }
+  #scale .line { position: absolute; left: 0; right: 0; top: 14px; height: 4px; background: #232b3a; border-radius: 2px; }
+  #scale .tick { position: absolute; top: 8px; width: 2px; height: 16px; background: #8f98a8; }
+  #scale .name { position: absolute; top: 28px; font-size: 11px; color: #8f98a8; transform: translateX(-50%); white-space: nowrap; }
+  #scale .name.r1 { top: 44px; }
+  #scale .name.r2 { top: 60px; }
+  #scale .me { position: absolute; top: 3px; width: 12px; height: 26px; margin-left: -6px; background: #f59e0b; border-radius: 3px; box-shadow: 0 0 14px #f59e0b; }
+  .box { background: #121722; border: 1px solid #232b3a; border-radius: 8px; padding: 12px 14px; margin-top: 12px; }
+  .box canvas { border: 0; }
+  .dot { display: inline-block; width: 11px; height: 11px; border-radius: 2px; vertical-align: -1px; margin: 0 4px 0 10px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Does it listen?</h1>
+  <p class="sub">Play a short phrase. The model answers, and the threads show which of your notes each of its notes leaned on.</p>
+  <canvas id="roll" width="1900" height="640"></canvas>
+  <div class="row">
+    <small><span class="dot" style="background:#f59e0b;margin-left:0"></span>your notes, brighter means the answer leaned on it more
+    <span class="dot" style="background:#60a5fa"></span>the model's answer
+    <span class="dot" style="background:linear-gradient(90deg,#f59e0b,#60a5fa)"></span>a thread: swapping that note of yours would cost this note of the answer the most. Point at a note to follow its threads.</small>
+  </div>
+  <div id="keys"></div>
+  <div class="row">
+    <button id="sample">Load a sample phrase</button>
+    <button id="go" class="main" disabled>Answer (Enter)</button>
+    <button id="clear">Clear</button>
+    <label><input type="checkbox" id="jam"> jam: answer when I stop playing</label>
+    <button id="midi">MIDI keyboard</button>
+    <label>temperature <input id="temp" type="range" min="0.5" max="1.5" step="0.1" value="1"> <span id="tempv">1.0</span></label>
+    <label>answer length <select id="len"><option>8</option><option selected>16</option><option>24</option></select> notes</label>
+  </div>
+  <small>Keys A to ' play white and black notes from middle C. Z and X move an octave. Stop playing for a moment and press Enter. A MIDI keyboard plays with its own touch.</small>
+  <div class="box">
+    <div><span id="score">&nbsp;</span> <span id="unit"></span></div>
+    <div id="scale"><div class="line"></div></div>
+    <div id="note"><small>Zero means the answer would be just as likely after someone else's phrase. Reference marks come from 300 held-out phrases, see results/results.json.</small></div>
+  </div>
+  <div class="box">
+    <small>This session, one bar per exchange. The lines are the real pianist and the model that never heard the call.</small>
+    <canvas id="strip" width="1900" height="190"></canvas>
+  </div>
+</main>
+<script>
+const roll = document.getElementById("roll"), ctx = roll.getContext("2d"), strip = document.getElementById("strip"), sx = strip.getContext("2d");
+const KEYS = "awsedftgyhujkolp;'", BLACK = [1, 3, 6, 8, 10];
+let ac = null, octave = 0, call = [], resp = [], attr = [], threads = [], gains = [], held = {}, t0 = null, refs = null, sampleIdx = 0, samples = [];
+let play = null, hover = null, boxes = [], session = [], waiting = null;
+
+function audio() { if (!ac) ac = new AudioContext(); if (ac.state === "suspended") ac.resume(); }
+
+function tone(pitch, when, dur, vel) {
+  const f = 440 * 2 ** ((pitch - 69) / 12), t = ac.currentTime + when, len = Math.min(Math.max(dur, 0.12), 4) + 0.5;
+  const g = ac.createGain(), peak = 0.22 * (vel / 127) ** 1.4;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(peak, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(peak * 0.25, t + len - 0.45);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  g.connect(ac.destination);
+  for (const [h, a] of [[1, 1], [2, 0.35], [3, 0.12]]) {
+    const o = ac.createOscillator(), og = ac.createGain();
+    o.frequency.value = f * h; og.gain.value = a;
+    o.connect(og).connect(g); o.start(t); o.stop(t + len);
+  }
+}
+
+function start(from, delay) { play = { from: from, at: ac.currentTime + delay }; }
+
+function block(b, fill, shine) {
+  ctx.shadowColor = fill; ctx.shadowBlur = shine;
+  ctx.fillStyle = fill; ctx.beginPath(); ctx.roundRect(b.x, b.y, b.w, b.h, 5); ctx.fill();
+  ctx.shadowBlur = 0;
+}
+
+function draw() {
+  const W = roll.width, H = roll.height, all = call.concat(resp);
+  ctx.fillStyle = "#0b0e14"; ctx.fillRect(0, 0, W, H);
+  boxes = [];
+  if (!all.length) {
+    ctx.fillStyle = "#566072"; ctx.font = "30px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("play a phrase, or load a sample", W / 2, H / 2);
+    requestAnimationFrame(draw); return;
+  }
+  const lo = Math.min(...all.map(n => n[1])) - 4, hi = Math.max(...all.map(n => n[1])) + 6;
+  const end = Math.max(...all.map(n => n[0] + Math.min(n[2], 1.5)), 2) * 1.02;
+  const x = t => 30 + t / end * (W - 60), y = p => H - 30 - (p - lo) / (hi - lo) * (H - 60), h = Math.max(8, (H - 60) / (hi - lo) * 0.8);
+  const spot = n => ({ x: x(n[0]), y: y(n[1]) - h / 2, w: Math.max(10, x(Math.min(n[2], 1.5)) - x(0)), h: h });
+  const now = play ? play.from + (ac.currentTime - play.at) : -1, sounding = n => now >= n[0] && now <= n[0] + Math.max(n[2], 0.18);
+  for (let p = Math.ceil(lo / 12) * 12; p <= hi; p += 12) { ctx.fillStyle = "#151b27"; ctx.fillRect(30, y(p), W - 60, 2); }
+  const cb = call.map(spot), rb = resp.map(spot), top = Math.max(...attr, 0.5);
+  cb.forEach((b, i) => boxes.push({ ...b, side: "call", i: i }));
+  rb.forEach((b, j) => boxes.push({ ...b, side: "resp", i: j }));
+  const live = resp.findIndex(sounding), focus = hover || (live >= 0 ? { side: "resp", i: live } : null);
+  if (threads.length) {
+    const peak = Math.max(...threads.flat(), 0.5);
+    rb.forEach((b, j) => {
+      const best = threads.map((row, i) => [row[j], i]).sort((u, v) => v[0] - u[0]).slice(0, 3).filter(u => u[0] > 0.15);
+      best.forEach(([bits, i]) => {
+        const a = cb[i], lit = !focus || (focus.side === "resp" ? focus.i === j : focus.i === i);
+        const x1 = a.x + a.w, y1 = a.y + h / 2, x2 = b.x, y2 = b.y + h / 2, lift = 50 + 0.1 * (x2 - x1), shade = ctx.createLinearGradient(x1, 0, x2, 0);
+        const alpha = (lit ? 0.25 + 0.75 * bits / peak : 0.06) * (focus && lit ? 1 : 0.7);
+        shade.addColorStop(0, `rgba(245,158,11,${alpha})`); shade.addColorStop(1, `rgba(96,165,250,${alpha})`);
+        ctx.strokeStyle = shade; ctx.lineWidth = 1.5 + 5 * bits / peak;
+        ctx.beginPath(); ctx.moveTo(x1, y1); ctx.bezierCurveTo(x1 + (x2 - x1) * 0.4, y1 - lift, x2 - (x2 - x1) * 0.4, y2 - lift, x2, y2); ctx.stroke();
+      });
+    });
+  }
+  call.forEach((n, i) => {
+    const a = attr.length ? Math.max(0, attr[i]) / top : 0.5, hot = sounding(n) || (focus && focus.side === "call" && focus.i === i);
+    block(cb[i], `rgba(245,158,11,${0.25 + 0.75 * a})`, hot ? 34 : 10 * a);
+  });
+  resp.forEach((n, j) => block(rb[j], "#60a5fa", sounding(n) || (focus && focus.side === "resp" && focus.i === j) ? 34 : 4));
+  if (resp.length) {
+    const split = x((call[call.length - 1][0] + resp[0][0]) / 2);
+    ctx.strokeStyle = "#2f394b"; ctx.setLineDash([8, 8]); ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(split, 10); ctx.lineTo(split, H - 10); ctx.stroke(); ctx.setLineDash([]);
+    ctx.font = "22px sans-serif"; ctx.fillStyle = "#566072"; ctx.textAlign = "right"; ctx.fillText("you", split - 14, 32); ctx.textAlign = "left"; ctx.fillText("the model", split + 14, 32);
+  }
+  if (now >= 0 && now <= end) { ctx.fillStyle = "rgba(232,234,240,.5)"; ctx.fillRect(x(now), 0, 2, H); }
+  if (hover && attr.length) {
+    const b = hover.side === "call" ? cb[hover.i] : rb[hover.i];
+    const text = hover.side === "call" ? `swapping this note costs the answer ${attr[hover.i].toFixed(1)} bits` : `your phrase is worth ${gains[hover.i].toFixed(1)} bits on this note`;
+    ctx.font = "24px sans-serif"; ctx.textAlign = b.x > W / 2 ? "right" : "left"; ctx.fillStyle = "#e8eaf0"; ctx.fillText(text, b.x + (b.x > W / 2 ? b.w : 0), Math.max(60, b.y - 14));
+  }
+  requestAnimationFrame(draw);
+}
+
+function bars() {
+  const W = strip.width, H = strip.height;
+  sx.clearRect(0, 0, W, H);
+  if (!refs) return;
+  const marks = [["real pianist", "#8f98a8"], ["deaf model", "#566072"]].map(([n, c]) => [refs.systems[n].bits_per_note[0], n, c]);
+  const hi = Math.max(3, ...session) * 1.1, lo = Math.min(-0.3, ...session), y = v => H - 12 - (v - lo) / (hi - lo) * (H - 30);
+  marks.forEach(([v, n, c]) => { sx.fillStyle = c; sx.fillRect(0, y(v), W, 2); sx.font = "20px sans-serif"; sx.textAlign = "right"; sx.fillText(`${n} ${v.toFixed(2)}`, W - 6, y(v) - 6); });
+  session.slice(-28).forEach((v, i) => { sx.fillStyle = "#f59e0b"; sx.fillRect(10 + i * 58, Math.min(y(v), y(0)), 44, Math.abs(y(v) - y(0)) + 1); sx.fillStyle = "#e8eaf0"; sx.textAlign = "center"; sx.fillText(v.toFixed(1), 32 + i * 58, Math.min(y(v), y(0)) - 6); });
+}
+
+function buildKeys() {
+  const el = document.getElementById("keys"); el.innerHTML = "";
+  let white = 0; const nWhite = KEYS.split("").filter((_, i) => !BLACK.includes(i % 12)).length;
+  KEYS.split("").forEach((k, i) => {
+    const d = document.createElement("div"); d.dataset.i = i; d.textContent = k.toUpperCase();
+    if (BLACK.includes(i % 12)) { d.className = "bk"; d.style.left = (white / nWhite * 100 - 2.6) + "%"; }
+    else { d.className = "wk"; white++; }
+    d.onmousedown = () => down(i); d.onmouseup = d.onmouseleave = () => up(i);
+    el.appendChild(d);
+  });
+}
+
+function reset() { call = []; resp = []; attr = []; threads = []; gains = []; t0 = null; play = null; hover = null; }
+
+function down(i, pitch = 60 + 12 * octave + i, vel = 80) {
+  if (held[i]) return;
+  audio(); clearTimeout(waiting);
+  if (resp.length) { reset(); showScore(null); }
+  const now = performance.now() / 1000; if (t0 === null) t0 = now;
+  held[i] = [now - t0, pitch, 0.3, vel]; call.push(held[i]);
+  tone(pitch, 0, 0.4, vel);
+  document.querySelector(`[data-i="${i}"]`)?.classList.add("on");
+  document.getElementById("go").disabled = call.length < 2;
+}
+
+function up(i) {
+  if (!held[i]) return;
+  held[i][2] = Math.max(0.05, performance.now() / 1000 - t0 - held[i][0]); delete held[i];
+  document.querySelector(`[data-i="${i}"]`)?.classList.remove("on");
+  if (document.getElementById("jam").checked && call.length >= 3 && !Object.keys(held).length) waiting = setTimeout(go, 1300);
+}
+
+const SHOW = { "deaf model": "deaf model", "real pianist": "real pianist", "model t=1.0": "this model on average", "continuator": "continuator", "parrot": "parrot" };
+
+function showScore(r) {
+  document.getElementById("score").innerHTML = r ? r.bits_per_note.toFixed(2) : "&nbsp;";
+  document.getElementById("unit").textContent = r ? "bits per note: how much more likely this answer is after your phrase than after other phrases" : "";
+  const scale = document.getElementById("scale"); scale.querySelectorAll(".tick,.name,.me").forEach(e => e.remove());
+  if (!refs) return;
+  const marks = Object.keys(SHOW).map(n => [refs.systems[n].bits_per_note[0], SHOW[n]]).sort((a, b) => a[0] - b[0]);
+  const vals = marks.map(m => m[0]).concat(r ? [r.bits_per_note] : []);
+  const lo = Math.min(...vals) - 0.3, hi = Math.max(...vals) + 0.3, pos = v => (v - lo) / (hi - lo) * 100;
+  marks.forEach(([v, n], i) => {
+    const t = document.createElement("div"); t.className = "tick"; t.style.left = pos(v) + "%"; scale.appendChild(t);
+    const l = document.createElement("div"); l.className = "name r" + (i % 3); l.style.left = pos(v) + "%"; l.textContent = `${n} ${v.toFixed(2)}`; scale.appendChild(l);
+  });
+  if (r) {
+    const m = document.createElement("div"); m.className = "me"; m.style.left = pos(r.bits_per_note) + "%"; scale.appendChild(m);
+    document.getElementById("note").innerHTML = "<small>Each thread is measured by swapping one of your notes for a note from another phrase and seeing how much less likely the answer's note becomes.</small>";
+  }
+}
+
+async function go() {
+  if (call.length < 2 || resp.length) return;
+  audio(); clearTimeout(waiting);
+  document.getElementById("go").disabled = true;
+  const body = { notes: call, seed: Math.floor(Math.random() * 1e9), temperature: +document.getElementById("temp").value, length: +document.getElementById("len").value };
+  const r = await (await fetch("/answer", { method: "POST", body: JSON.stringify(body) })).json();
+  call = call.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]).slice(-48);
+  resp = r.response; attr = r.attribution; threads = r.threads; gains = r.per_note;
+  const first = resp[0][0];
+  resp.forEach(n => tone(n[1], n[0] - first + 0.1, n[2], n[3]));
+  start(first, 0.1);
+  session.push(r.bits_per_note); bars();
+  showScore(r); window.lastAnswer = r;
+}
+
+roll.addEventListener("mousemove", ev => {
+  const r = roll.getBoundingClientRect(), px = (ev.clientX - r.left) * roll.width / r.width, py = (ev.clientY - r.top) * roll.height / r.height;
+  const hit = boxes.find(b => px >= b.x - 6 && px <= b.x + b.w + 6 && py >= b.y - 6 && py <= b.y + b.h + 6);
+  hover = hit ? { side: hit.side, i: hit.i } : null;
+});
+roll.addEventListener("mouseleave", () => hover = null);
+document.getElementById("sample").onclick = () => {
+  audio(); clearTimeout(waiting);
+  const s = samples[sampleIdx++ % samples.length];
+  reset(); held = {}; showScore(null);
+  call = s.notes.map(n => n.slice());
+  call.forEach(n => tone(n[1], n[0] + 0.05, n[2], n[3]));
+  start(0, 0.05);
+  document.getElementById("go").disabled = false;
+};
+document.getElementById("go").onclick = go;
+document.getElementById("clear").onclick = () => { clearTimeout(waiting); reset(); held = {}; showScore(null); document.getElementById("go").disabled = true; };
+document.getElementById("temp").oninput = e => document.getElementById("tempv").textContent = (+e.target.value).toFixed(1);
+document.getElementById("midi").onclick = async e => {
+  const access = navigator.requestMIDIAccess && await navigator.requestMIDIAccess().catch(() => null);
+  const wire = () => {
+    const names = [];
+    access.inputs.forEach(port => {
+      names.push(port.name);
+      port.onmidimessage = ({ data: [status, note, vel] }) => {
+        if ((status & 0xf0) === 0x90 && vel) down("m" + note, note, vel);
+        else if ((status & 0xe0) === 0x80) up("m" + note);
+      };
+    });
+    e.target.textContent = names.length ? names.join(", ") : "no MIDI keyboard found";
+  };
+  if (!access) return e.target.textContent = "this browser has no MIDI";
+  wire(); access.onstatechange = wire;
+};
+window.addEventListener("keydown", e => {
+  if (e.repeat || e.metaKey || e.ctrlKey) return;
+  if (e.key === "Enter") return go();
+  if (e.key === "z") octave = Math.max(-2, octave - 1);
+  if (e.key === "x") octave = Math.min(2, octave + 1);
+  const i = KEYS.indexOf(e.key.toLowerCase()); if (i >= 0) down(i);
+});
+window.addEventListener("keyup", e => { const i = KEYS.indexOf(e.key.toLowerCase()); if (i >= 0) up(i); });
+
+buildKeys(); draw();
+fetch("/static/samples.json").then(r => r.json()).then(s => samples = s.phrases);
+fetch("/results/results.json").then(r => r.json()).then(r => { refs = r; showScore(null); bars(); });
+</script>
+</body>
+</html>
