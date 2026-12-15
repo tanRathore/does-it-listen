@@ -1,0 +1,66 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dil-amt
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.product
+                    operator: In
+                    values:
+                      - NVIDIA-GeForce-RTX-3090
+                      - NVIDIA-GeForce-RTX-3090-Ti
+                      - NVIDIA-GeForce-RTX-4090
+                      - NVIDIA-A10
+                      - NVIDIA-TITAN-RTX
+                      - NVIDIA-L4
+                  - key: kubernetes.io/hostname
+                    operator: NotIn
+                    values:
+                      - hcc-nrp-shor-c6017.unl.edu
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: medialab
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: "8Gi"
+      containers:
+        - name: run
+          image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+          workingDir: /data/does-it-listen
+          command: ["/bin/bash", "-lc"]
+          args:
+            - |
+              set -uo pipefail
+              pip install -q "transformers==4.46.3" matplotlib
+              mkdir -p results
+              for size in medium small large; do
+                python amt.py --models stanford-crfm/music-$size-800k --out results/amt_$size.json || echo "music-$size-800k failed"
+              done
+              ls -la results
+          env:
+            - name: HF_HOME
+              value: /data/hf
+          resources:
+            requests:
+              memory: "24Gi"
+              cpu: "4"
+              nvidia.com/gpu: 1
+            limits:
+              memory: "24Gi"
+              cpu: "4"
+              nvidia.com/gpu: 1
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
